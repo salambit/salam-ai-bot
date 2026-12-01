@@ -1,106 +1,173 @@
+"""SALAM AI - Telegram chatbot powered by Groq, with per-user SQLite conversation memory."""
+from __future__ import annotations
 
+import logging
 import os
-import requests
-from flask import Flask, request
+import sqlite3
+from pathlib import Path
+from typing import List, Dict
+
+
+from dotenv import load_dotenv
+from groq import AsyncGroq
 from telegram import Update
-from telegram.ext import (
-    Application,
-    CommandHandler,
-    MessageHandler,
-    ContextTypes,
-    filters,
+from telegram.constants import ChatAction
+from telegram.ext import Application, CommandHandler, MessageHandler, ContextTypes, filters
+
+
+load_dotenv()
+
+logging.basicConfig(
+    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+    level=logging.INFO,
+)
+log = logging.getLogger("salam_ai")
+
+TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
+GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile").strip()
+DB_PATH = Path(os.getenv("SALAM_DB_PATH", "salam_memory.sqlite3"))
+MAX_HISTORY = int(os.getenv("MAX_HISTORY_MESSAGES", "16"))
+SYSTEM_PROMPT = os.getenv(
+    "SALAM_SYSTEM_PROMPT",
+    "أنت سلام (SALAM AI)، مساعد ذكي وودود. تحدث بالعراقي الطبيعي إذا المستخدم يكتب بالعراقي، "
+    "وبالعربية الفصحى أو الإنجليزية حسب لغة المستخدم. كن واضحاً، مفيداً، ومحترماً. "
+    "لا تدّعِ أنك تعرف معلومات غير متأكد منها. حافظ على سياق المحادثة ضمن الرسائل المتاحة لك. "
+    "إذا طُلب منك شيء خطير أو غير قانوني، وجّه المستخدم إلى بديل آمن.",
 )
 
-TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
-GROQ_KEY = os.environ["GROQ_API_KEY"]
-PORT = int(os.environ.get("PORT", 10000))
-WEBHOOK_URL = os.environ["WEBHOOK_URL"]
 
-app = Flask(__name__)
-bot_app = None
-history = {}
+client = AsyncGroq(api_key=GROQ_API_KEY) if GROQ_API_KEY else None
 
-def ask_ai(messages):
-    response = requests.post(
-        "https://api.groq.com/openai/v1/chat/completions",
-        headers={
-            "Authorization": f"Bearer {GROQ_KEY}",
-            "Content-Type": "application/json",
-        },
-        json={
-            "model": "llama-3.3-70b-versatile",
-            "messages": messages,
-            "max_tokens": 1000,
-            "temperature": 0.7,
-        },
-        timeout=60,
+
+
+def init_db() -> None:
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(DB_PATH) as db:
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS messages ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, "
+            "role TEXT NOT NULL, content TEXT NOT NULL, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)"
+        )
+        db.execute("CREATE INDEX IF NOT EXISTS idx_messages_user_id_id ON messages(user_id, id)")
+
+
+def save_message(user_id: int, role: str, content: str) -> None:
+    with sqlite3.connect(DB_PATH) as db:
+        db.execute("INSERT INTO messages(user_id, role, content) VALUES (?, ?, ?)", (user_id, role, content))
+
+
+def get_history(user_id: int, limit: int = MAX_HISTORY) -> List[Dict[str, str]]:
+    with sqlite3.connect(DB_PATH) as db:
+        rows = db.execute(
+            "SELECT role, content FROM messages WHERE user_id = ? ORDER BY id DESC LIMIT ?",
+            (user_id, limit),
+        ).fetchall()
+    rows.reverse()
+    return [{"role": role, "content": content} for role, content in rows]
+
+
+
+def clear_history(user_id: int) -> None:
+    with sqlite3.connect(DB_PATH) as db:
+        db.execute("DELETE FROM messages WHERE user_id = ?", (user_id,))
+
+
+
+def split_text(text: str, max_chars: int = 4000) -> List[str]:
+    """Split long responses into Telegram-safe chunks, preferring line breaks."""
+    chunks: List[str] = []
+    while len(text) > max_chars:
+        cut = text.rfind("\n", 0, max_chars)
+        if cut < max_chars // 2:
+            cut = max_chars
+        chunks.append(text[:cut].strip())
+        text = text[cut:].strip()
+    if text:
+        chunks.append(text)
+    return chunks or ["..."]
+
+
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = (
+        "هلا بيك! آني سلام 🤖\n"
+        "مساعدك الذكي، أگدر أساعدك بالأسئلة، الكتابة، الترجمة، الأفكار، وغيرها.\n\n"
+        "اكتبلي أي شي تريد، وإذا تريد تمسح ذاكرة محادثتنا استخدم /reset."
     )
-    response.raise_for_status()
-    return response.json()["choices"][0]["message"]["content"]
+    await update.effective_message.reply_text(message)
 
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(
-        "أهلاً بيك 🤖\nأنا SALAM AI، مساعدك الذكي. شلون أگدر أساعدك؟"
+
+
+async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await update.effective_message.reply_text(
+        "الأوامر المتوفرة:\n/start - بدء المحادثة\n/help - عرض المساعدة\n/reset - مسح ذاكرة محادثتك\n\nبس اكتب رسالتك حتى أحچي وياك."
     )
 
-async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    chat_id = update.effective_chat.id
-    text = update.message.text
 
-    if chat_id not in history:
-        history[chat_id] = [{
-            "role": "system",
-            "content": (
-                "You are SALAM AI, a smart and friendly assistant. "
-                "Reply in Iraqi Arabic when the user speaks Iraqi Arabic. "
-                "Also support Arabic and English. Be helpful and accurate."
-            )
-        }]
 
-    history[chat_id].append({"role": "user", "content": text})
-    history[chat_id] = [history[chat_id][0]] + history[chat_id][-10:]
+async def reset_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    if user:
+        clear_history(user.id)
+    await update.effective_message.reply_text("تم مسح سجل محادثتنا. نبدأ من جديد! 🧹")
 
+
+
+async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not client:
+        await update.effective_message.reply_text(
+            "البوت بعده مو متهيّأ بالكامل. صاحب البوت لازم يضيف GROQ_API_KEY بملف البيئة."
+        )
+        return
+    user = update.effective_user
+    message = update.effective_message
+    if not user or not message or not message.text:
+        return
+
+    user_text = message.text.strip()
+    if not user_text:
+        return
+
+    await context.bot.send_chat_action(chat_id=update.effective_chat.id, action=ChatAction.TYPING)
+    history = get_history(user.id)
+    request_messages = [{"role": "system", "content": SYSTEM_PROMPT}, *history, {"role": "user", "content": user_text}]
     try:
-        answer = await __import__("asyncio").to_thread(
-            ask_ai, history[chat_id]
+        completion = await client.chat.completions.create(
+            model=GROQ_MODEL,
+            messages=request_messages,
+            temperature=0.7,
+            max_tokens=1200,
         )
-        history[chat_id].append({
-            "role": "assistant",
-            "content": answer
-        })
-        await update.message.reply_text(answer)
-    except Exception:
-        await update.message.reply_text(
-            "صار خطأ مؤقت، حاول مرة ثانية."
+        answer = completion.choices[0].message.content or "ما طلعت عندي إجابة، جرّب مرة ثانية."
+        save_message(user.id, "user", user_text)
+        save_message(user.id, "assistant", answer)
+        for chunk in split_text(answer):
+            await message.reply_text(chunk)
+    except Exception as exc:
+        log.exception("Chat request failed")
+        await message.reply_text(
+            "صار خطأ مؤقت بالاتصال بالذكاء الاصطناعي. جرّب بعد شوي.\n"
+            "(إذا أنت صاحب البوت، راجع سجل التشغيل حتى تعرف السبب.)"
         )
 
-@app.get("/")
-def home():
-    return "SALAM AI is running!"
 
-@app.post("/webhook")
-async def webhook():
-    update = Update.de_json(
-        request.get_json(force=True),
-        bot_app.bot
-    )
-    await bot_app.process_update(update)
-    return "OK"
 
-async def initialize():
-    global bot_app
-    bot_app = Application.builder().token(TOKEN).build()
-    bot_app.add_handler(CommandHandler("start", start))
-    bot_app.add_handler(
-        MessageHandler(filters.TEXT & ~filters.COMMAND, chat)
-    )
-    await bot_app.initialize()
-    await bot_app.start()
-    await bot_app.bot.set_webhook(WEBHOOK_URL + "/webhook")
+def main() -> None:
+    if not TELEGRAM_TOKEN:
+        raise SystemExit("Missing TELEGRAM_BOT_TOKEN. Copy .env.example to .env and set your bot token.")
+    if not GROQ_API_KEY:
+        raise SystemExit("Missing GROQ_API_KEY. Copy .env.example to .env and set your Groq API key.")
+    init_db()
+    app = Application.builder().token(TELEGRAM_TOKEN).build()
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("help", help_command))
+    app.add_handler(CommandHandler("reset", reset_command))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, chat))
+    log.info("SALAM AI is starting (model=%s)", GROQ_MODEL)
+    app.run_polling(allowed_updates=Update.ALL_TYPES)
+
+
 
 if __name__ == "__main__":
-    import asyncio
-    from threading import Thread
-
-    asyncio.run(initialize())
-    app.run(host="0.0.0.0", port=PORT)
+    main()
