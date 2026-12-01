@@ -4,6 +4,7 @@ from __future__ import annotations
 import logging
 import os
 import sqlite3
+import secrets
 from pathlib import Path
 from typing import List, Dict
 
@@ -28,6 +29,11 @@ GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
 GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile").strip()
 DB_PATH = Path(os.getenv("SALAM_DB_PATH", "salam_memory.sqlite3"))
 MAX_HISTORY = int(os.getenv("MAX_HISTORY_MESSAGES", "16"))
+# Render provides RENDER_EXTERNAL_URL automatically for deployed web services.
+PUBLIC_URL = os.getenv("WEBHOOK_URL", os.getenv("RENDER_EXTERNAL_URL", "")).strip().rstrip("/")
+WEBHOOK_PATH = os.getenv("WEBHOOK_PATH", "telegram-webhook").strip().strip("/")
+WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "").strip() or secrets.token_urlsafe(32)
+PORT = int(os.getenv("PORT", "10000"))
 SYSTEM_PROMPT = os.getenv(
     "SALAM_SYSTEM_PROMPT",
     "أنت سلام (SALAM AI)، مساعد ذكي وودود. تحدث بالعراقي الطبيعي إذا المستخدم يكتب بالعراقي، "
@@ -164,8 +170,24 @@ def main() -> None:
     app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CommandHandler("reset", reset_command))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, chat))
-    log.info("SALAM AI is starting (model=%s)", GROQ_MODEL)
-    app.run_polling(allowed_updates=Update.ALL_TYPES)
+    if not PUBLIC_URL:
+        raise SystemExit(
+            "Missing public URL. On Render, RENDER_EXTERNAL_URL should be set automatically; "
+            "otherwise set WEBHOOK_URL to your service URL."
+        )
+    if not PUBLIC_URL.startswith("https://"):
+        raise SystemExit("WEBHOOK_URL / RENDER_EXTERNAL_URL must start with https://")
+
+    webhook_url = f"{PUBLIC_URL}/{WEBHOOK_PATH}"
+    log.info("SALAM AI is starting with webhook (model=%s, url=%s)", GROQ_MODEL, webhook_url)
+    app.run_webhook(
+        listen="0.0.0.0",
+        port=PORT,
+        url_path=WEBHOOK_PATH,
+        webhook_url=webhook_url,
+        secret_token=WEBHOOK_SECRET,
+        allowed_updates=Update.ALL_TYPES,
+    )
 
 
 
